@@ -6,6 +6,7 @@ import os
 import json
 import time
 import tempfile
+import hashlib
 
 __all__ = ["attach"]
 
@@ -15,11 +16,17 @@ _MAX_AGE_SECS = 15 * 60
 
 def _state_dir() -> str:
     """Returns writable state directory path."""
-    d = os.path.join(os.path.expanduser("~"), ".proxima-agent")
+    base = os.environ.get("PROXIMA_DATA_DIR") or os.path.join(os.path.expanduser("~"), ".proxima-agent")
+    session_id = os.environ.get("PROXIMA_SESSION_ID")
+    if session_id:
+        namespace = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        d = os.path.join(base, "attachments", namespace)
+    else:
+        d = base
     try:
         os.makedirs(d, exist_ok=True)
-    except Exception:
-        pass
+    except OSError:
+        raise
     return d
 
 

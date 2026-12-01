@@ -73,3 +73,9 @@ ipc-port.json
 # Temp files
 *.tmp
 *.temp
+
+# Keep the Python SDK package tracked on case-insensitive filesystems.
+!/sdk/python/proxima/
+!/sdk/python/proxima/*.py
+/sdk/python/proxima/**/__pycache__/
+/sdk/python/proxima/**/*.pyc

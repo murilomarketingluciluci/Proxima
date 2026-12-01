@@ -1,7 +1,7 @@
 """Tests for proxima_agent.multi_agent.subagent — pure helpers.
 
 Covered: _build_subagent_prompt (task/context/rules), _extract_code_simple
-(JSON tool_calls, ```python blocks, none), and _trim_subagent_messages
+(explicit JSON tool_calls and rejection of explanatory blocks), and _trim_subagent_messages
 (tool-pair-safe trimming).
 
 run_subagent() itself is INTEGRATION-only: it constructs a real openai.OpenAI
@@ -36,17 +36,15 @@ class TestExtractCodeSimple(unittest.TestCase):
         self.assertEqual(code, "print(1)")
         self.assertEqual(desc, "run")
 
-    def test_extracts_python_code_block(self):
+    def test_rejects_explanatory_python_code_block(self):
         text = "Here you go:\n```python\nprint('hi')\n```\nDone."
-        code, desc = subagent._extract_code_simple(text)
-        self.assertEqual(code, "print('hi')")
+        self.assertIsNone(subagent._extract_code_simple(text))
 
-    def test_json_tool_call_with_string_arguments(self):
+    def test_rejects_nonconforming_text_tool_call(self):
         # arguments provided as a JSON string (common with some providers).
         text = '{"tool_calls":[{"function":{"name":"execute","arguments":"{\\"code\\":\\"x=1\\"}"}}]}'
         result = subagent._extract_code_simple(text)
-        self.assertIsNotNone(result)
-        self.assertEqual(result[0], "x=1")
+        self.assertIsNone(result)
 
     def test_returns_none_for_plain_text(self):
         self.assertIsNone(subagent._extract_code_simple("just a normal reply, no code"))

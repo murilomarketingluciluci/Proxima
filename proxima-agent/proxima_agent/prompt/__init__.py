@@ -148,6 +148,10 @@ class PromptManager:
 
     def reset(self):
         """Resets PromptManager state for a new conversation."""
+        if self._skill_store is not None:
+            self._skill_store.close()
+            self._skill_store = None
+            self._skill_retriever = None
         self._first_turn_sent = False
         self._prev_classification = None
         self._cached_prompt = None

@@ -628,6 +628,7 @@ class TestPromptManagerRouting(unittest.TestCase):
     def test_byok_first_turn_uses_full_prompt(self):
         from proxima_agent.prompt import PromptManager
         pm = PromptManager(byok_mode=True)
+        self.addCleanup(pm.reset)
         prompt = pm.get_prompt()
         # Full prompt has identity + tool docs
         self.assertIn("Proxima", prompt)
@@ -636,6 +637,7 @@ class TestPromptManagerRouting(unittest.TestCase):
     def test_byok_light_turn(self):
         from proxima_agent.prompt import PromptManager
         pm = PromptManager(byok_mode=True)
+        self.addCleanup(pm.reset)
         pm.get_prompt()  # consume first turn
         prompt = pm.get_prompt(user_message="fix bug")
         self.assertLess(len(prompt), 3000)  # Light is compact
@@ -643,6 +645,7 @@ class TestPromptManagerRouting(unittest.TestCase):
     def test_session_mode_uses_dynamic(self):
         from proxima_agent.prompt import PromptManager
         pm = PromptManager(byok_mode=False)
+        self.addCleanup(pm.reset)
         prompt = pm.get_prompt(
             user_message="Fix login bug in auth.py",
             config={"api_url": "http://127.0.0.1:3210/v1"},
@@ -657,6 +660,7 @@ class TestPromptManagerRouting(unittest.TestCase):
     def test_session_mode_rebuild_check(self):
         from proxima_agent.prompt import PromptManager
         pm = PromptManager(byok_mode=False)
+        self.addCleanup(pm.reset)
         config = {"api_url": "http://127.0.0.1:3210/v1"}
 
         p1 = pm.get_prompt(user_message="Fix bug", config=config)
@@ -669,6 +673,7 @@ class TestPromptManagerRouting(unittest.TestCase):
     def test_reset_clears_session_state(self):
         from proxima_agent.prompt import PromptManager
         pm = PromptManager(byok_mode=False)
+        self.addCleanup(pm.reset)
         pm.get_prompt(user_message="test", config={})
         self.assertIsNotNone(pm._prev_classification)
         pm.reset()

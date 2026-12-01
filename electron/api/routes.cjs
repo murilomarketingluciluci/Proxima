@@ -305,7 +305,7 @@ function createRouteHandler(deps) {
                             else sendJSON(res, 200, formatChatResponse(result, provider));
                         }
                     } else {
-                        const toolPrompt = buildToolCallingPrompt(body);
+                        const toolPrompt = buildToolCallingPrompt(conversationId && typeof conversationId === 'string' && conversationId.startsWith('temporary:') && provider === 'chatgpt' ? { ...body, _proximaTemporaryBridge: true } : body);
                         if (!toolPrompt) return sendError(res, 400, 'No message provided');
                         if (TOOL_DEBUG) console.log('[TOOL-CALL/Legacy] Provider:', provider, '| Tools:', body.tools.length);
                         const result = await queryProvider(provider, toolPrompt, filePath, gemini, null, conversationId, body._byokKey, null, resolved.byokModelId, chatgpt, resolvedThinkingLevel);

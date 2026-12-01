@@ -27,3 +27,6 @@ proxima-agent = "proxima_agent.cli:_safe_main"
 
 [tool.setuptools.packages.find]
 include = ["proxima_agent", "proxima_agent.*"]
+
+[tool.setuptools.package-data]
+"proxima_agent.web" = ["static/*", "static/**/*"]

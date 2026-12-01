@@ -123,6 +123,7 @@ function connectWS() {
 
     State.ws.onopen = () => {
         State.connected = true;
+        if (State.conversationId) wsSend({type:'subscribe', conversation_id:State.conversationId});
         // Reset reconnect attempts after 5s of connection stability.
         // Prevents reconnect loops if multiple tabs are open.
         if (State._stableTimer) clearTimeout(State._stableTimer);
@@ -156,7 +157,10 @@ function connectWS() {
 
 // Route incoming messages
 function routeMessage(msg) {
+    if (msg.conversation_id && msg.type !== 'session_init' && msg.conversation_id !== State.conversationId) return;
     const h = {
+        queue_update: onQueueUpdate,
+        user_message: onDispatchedUserMessage,
         status: onStatus,
         session_init: onSession,
         session_reset: onSession,
@@ -201,9 +205,15 @@ function onStatus(msg) {
 }
 
 function onSession(msg) {
+    if (!State.conversationId && sessionStorage.getItem('proxima-temporary:new') === '1' && msg.conversation_id) {
+        sessionStorage.setItem('proxima-temporary:' + msg.conversation_id,'1');
+        sessionStorage.removeItem('proxima-temporary:new');
+    }
     State.conversationId = msg.conversation_id;
     if (msg.type === 'session_reset') {
         State.agentRunning = false;
+        const queuePanel = document.getElementById("session-queue-panel");
+        if (queuePanel) { queuePanel.hidden = true; queuePanel.dataset.expanded = "false"; }
         hideTyping(true);
         syncUI();
         DOM.chatMessages.innerHTML = '';
@@ -487,6 +497,7 @@ function onCodeResult(msg) {
 }
 
 function onInputRequest(msg) {
+    State._pendingRequest = {task_id:msg.task_id,request_id:msg.request_id,conversation_id:msg.conversation_id};
     // Structured approval piggybacked on input_request (backward compat)
     if (msg.is_approval || msg.action || msg.reasons) {
         return onApprovalRequest(msg);
@@ -495,6 +506,7 @@ function onInputRequest(msg) {
 }
 
 function onApprovalRequest(msg) {
+    State._pendingRequest = {task_id:msg.task_id,request_id:msg.request_id,conversation_id:msg.conversation_id};
     const action = msg.action || 'Execute code';
     const code = msg.code || '';
     const reasons = Array.isArray(msg.reasons) ? msg.reasons : [];
@@ -517,6 +529,7 @@ function onApprovalRequest(msg) {
 }
 
 function onSuggestRequest(msg) {
+    State._pendingRequest = {task_id:msg.task_id,request_id:msg.request_id,conversation_id:msg.conversation_id};
     // Render suggest options as interactive buttons.
     // Empty choice acts as skip to let the agent decide.
     hideTyping();
@@ -694,6 +707,13 @@ function onDebugLog(msg) {
 }
 
 // Chat interface UI helpers
+function onDispatchedUserMessage(msg) {
+    if (msg.conversation_id !== State.conversationId) return;
+    if (msg.task_id && Array.from(DOM.chatMessages.querySelectorAll('[data-task-id]')).some(el => el.dataset.taskId === msg.task_id)) return;
+    const el = addUserMsg(msg.content || '', msg.file_names || []);
+    if (el && msg.task_id) el.dataset.taskId = msg.task_id;
+}
+
 function addUserMsg(text, fileNames = []) {
     hideWelcome();
     const el = document.createElement('div');
@@ -710,6 +730,7 @@ function addUserMsg(text, fileNames = []) {
     addMessageCopyButton(el, text);
     State.messageCount++;
     scrollDown();
+    return el;
 }
 
 function mkAssistantMsg() {
@@ -1003,24 +1024,65 @@ function addMessageCopyButton(messageEl, textToCopy) {
 // File upload management
 function initFileUpload() {
     if (!DOM.fileInput || !DOM.chatInput) return;
-
     DOM.fileInput.addEventListener('change', () => {
         for (const f of DOM.fileInput.files) addFile(f);
         DOM.fileInput.value = '';
     });
-
-    const ic = DOM.chatInput.closest('.composer-card') || DOM.chatInput.closest('.input-container');
-    if (ic) {
-        ic.addEventListener('dragover', (e) => { e.preventDefault(); ic.style.borderColor = 'var(--accent)'; });
-        ic.addEventListener('dragleave', () => { ic.style.borderColor = ''; });
-        ic.addEventListener('drop', (e) => {
-            e.preventDefault(); ic.style.borderColor = '';
-            for (const f of e.dataTransfer.files) addFile(f);
-        });
-    }
+    const composer = DOM.chatInput.closest('.composer-card') || DOM.chatInput.closest('.input-container');
+    let dragDepth = 0;
+    const hasFiles = e => Array.from(e.dataTransfer?.types || []).includes('Files');
+    document.addEventListener('dragenter', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        dragDepth++;
+        composer?.classList.add('attachment-drag-active');
+    });
+    document.addEventListener('dragover', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+    });
+    document.addEventListener('dragleave', e => {
+        if (!hasFiles(e)) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (!dragDepth) composer?.classList.remove('attachment-drag-active');
+    });
+    document.addEventListener('drop', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        dragDepth = 0;
+        composer?.classList.remove('attachment-drag-active');
+        for (const file of e.dataTransfer.files) addFile(file);
+        DOM.chatInput.focus();
+    });
+    document.addEventListener('paste', e => {
+        if (e.defaultPrevented) return;
+        const target = e.target;
+        if (target !== DOM.chatInput && (target?.matches?.('input, textarea, select') || target?.isContentEditable)) return;
+        if (document.querySelector('.modal.visible') && target !== DOM.chatInput) return;
+        const images = Array.from(e.clipboardData?.items || [])
+            .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+            .map(item => item.getAsFile()).filter(Boolean);
+        if (!images.length) return;
+        e.preventDefault();
+        for (const image of images) {
+            const ext = ({'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif','image/bmp':'bmp','image/tiff':'tiff'})[image.type] || 'img';
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            const name = `screenshot-${stamp}-${crypto.randomUUID().slice(0,8)}.${ext}`;
+            addFile(new File([image], name, {type:image.type}));
+        }
+        DOM.chatInput.focus();
+    });
 }
 
 function addFile(file) {
+    if (!(file instanceof File)) return;
+    if (!file.size) { toast('Empty file', 'error'); return; }
+    if (file.size > 25 * 1024 * 1024) { toast('File exceeds 25 MB', 'error'); return; }
+    if (State.attachedFiles.length) {
+        toast('Only one attachment per message is currently supported. Remove the current attachment first.', 'info');
+        return;
+    }
     State.attachedFiles.push(file);
     renderFiles();
 }
@@ -1031,18 +1093,37 @@ function removeFile(idx) {
 }
 
 function renderFiles() {
-    if (State.attachedFiles.length === 0) {
-        DOM.filePreview.classList.add('hidden');
-        DOM.filePreview.innerHTML = '';
-        return;
-    }
-    DOM.filePreview.classList.remove('hidden');
-    DOM.filePreview.innerHTML = State.attachedFiles.map((f, i) => {
-        const icon = f.type.startsWith('image/') ? '\uD83D\uDDBC' : '\uD83D\uDCC4';
-        return `<div class="file-chip">${icon} <span>${esc(f.name)}</span><span class="file-chip-remove" data-idx="${i}">\u00D7</span></div>`;
-    }).join('');
-    DOM.filePreview.querySelectorAll('.file-chip-remove').forEach(btn => {
-        btn.addEventListener('click', () => removeFile(parseInt(btn.dataset.idx)));
+    if (!DOM.filePreview) return;
+    for (const url of State._attachmentPreviewURLs || []) URL.revokeObjectURL(url);
+    State._attachmentPreviewURLs = [];
+    DOM.filePreview.replaceChildren();
+    DOM.filePreview.classList.toggle('hidden', !State.attachedFiles.length);
+    State.attachedFiles.forEach((file, idx) => {
+        const chip = document.createElement('div');
+        chip.className = 'file-chip attachment-preview-chip';
+        if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name)) {
+            const image = document.createElement('img');
+            image.alt = 'Attachment preview';
+            image.className = 'attachment-thumbnail';
+            const reader = new FileReader();
+            reader.onload = () => { if (image.isConnected) image.src = String(reader.result); };
+            reader.onerror = () => { image.alt = 'Preview unavailable'; };
+            image.onerror = () => { image.alt = 'Preview unavailable'; };
+            chip.appendChild(image);
+            reader.readAsDataURL(file);
+        }
+        const label = document.createElement('span');
+        label.textContent = file.name;
+        label.title = file.name;
+        chip.appendChild(label);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'file-chip-remove';
+        remove.textContent = '×';
+        remove.setAttribute('aria-label', 'Remove attachment');
+        remove.onclick = () => removeFile(idx);
+        chip.appendChild(remove);
+        DOM.filePreview.appendChild(chip);
     });
 }
 
@@ -1458,6 +1539,16 @@ async function loadConv(id, shouldPushState = true) {
         const r = await fetch(`/api/conversations/${id}`);
         const data = await r.json();
         State.conversationId = id;
+        const queuePanel = document.getElementById("session-queue-panel");
+        if (queuePanel) { queuePanel.hidden = true; queuePanel.dataset.expanded = "false"; }
+        State._pendingRequest = null;
+        State.agentRunning = false;
+        State.currentStreamEl = null;
+        State.currentStreamText = '';
+        State.lastCodeCard = null;
+        DOM.approvalModal.classList.remove('visible');
+        syncUI();
+        wsSend({type:'subscribe', conversation_id:id});
         DOM.chatMessages.innerHTML = '';
         State.messageCount = 0;
         hideWelcome();
@@ -1484,6 +1575,9 @@ async function loadConv(id, shouldPushState = true) {
                     const el = document.createElement('div');
                     el.className = 'message user';
                     el.innerHTML = `${USER_AVATAR_HTML}<div class="message-bubble">${esc(item.content || '')}</div>`;
+                    let metadata = item.metadata;
+                    if (typeof metadata === 'string') { try { metadata = JSON.parse(metadata); } catch (_) { metadata = null; } }
+                    if (metadata?.task_id) el.dataset.taskId = metadata.task_id;
                     DOM.chatMessages.appendChild(el);
                     addMessageCopyButton(el, item.content || '');
                     State.messageCount++;
@@ -1719,7 +1813,7 @@ function initSettings() {
 // UI state synchronization
 function syncUI() {
     if (State.agentRunning) {
-        DOM.sendBtn.style.display = 'none';
+        DOM.sendBtn.style.display = 'flex';
         DOM.stopBtn.style.display = 'flex';
         showTyping();
     } else {
@@ -1728,8 +1822,8 @@ function syncUI() {
         DOM.sendBtn.disabled = false;
         hideTyping(true);
     }
-    DOM.chatInput.disabled = State.agentRunning;
-    DOM.chatInput.placeholder = State.agentRunning ? '' : 'Tell me what to do...';
+    DOM.chatInput.disabled = false;
+    DOM.chatInput.placeholder = State.agentRunning ? 'Send another instruction to the queue...' : 'Tell me what to do...';
     if (!State.agentRunning) DOM.chatInput.focus();
 }
 
@@ -1798,14 +1892,26 @@ function toast(msg, type = 'info') {
 
 async function sendUserMsg() {
     const text = DOM.chatInput.value.trim();
-    if (!text || !State.connected || State.agentRunning) return;
+    if ((!text && !State.attachedFiles.length) || !State.connected) return;
+    if (State._sending) return;
+    State._sending = true;
+    const targetConversation = State.conversationId;
+    const targetModel = State.selectedModel;
+    const targetMode = State.selectedMode;
+    const targetThinking = State.selectedThinkingLevel;
+    const temporaryChat = document.getElementById('temporary-chat-mode')?.getAttribute('aria-pressed') === 'true';
+    if (temporaryChat && !/^chatgpt(?::|$)/.test(targetModel || '')) {
+        State._sending = false;
+        toast('Temporary Chat requires an explicit ChatGPT model.', 'error');
+        return;
+    }
+    const delivery = document.getElementById('delivery-mode')?.value || 'queue';
 
     // Snapshot attached files before clearing input
     const files = [...State.attachedFiles];
     const fileNames = files.map(f => f.name);
 
-    // Show user message immediately (with file chips)
-    addUserMsg(text, fileNames);
+    // Pending messages remain exclusively in the queue until dispatched.
     DOM.chatInput.value = '';
     DOM.chatInput.style.height = 'auto';
     State.attachedFiles = [];
@@ -1837,20 +1943,32 @@ async function sendUserMsg() {
 
     const payload = {
         type: 'message',
-        content: text,
-        model: State.selectedModel,
-        mode: State.selectedMode,
-        conversation_id: State.conversationId,
+        content: text || 'Analyze the attached file.',
+        model: targetModel,
+        mode: targetMode,
+        conversation_id: targetConversation,
+        delivery: delivery,
+        temporary_chat: temporaryChat,
         file_path: filePath,
+        file_names: fileNames,
     };
-    if (State.selectedThinkingLevel && State.selectedThinkingLevel !== 'default') {
-        payload.thinking_level = State.selectedThinkingLevel;
+    if (targetThinking && targetThinking !== 'default') {
+        payload.thinking_level = targetThinking;
     }
     wsSend(payload);
+    State._sending = false;
 }
 
 function wsSend(data) {
-    if (State.ws && State.ws.readyState === WebSocket.OPEN) State.ws.send(JSON.stringify(data));
+    if (State.ws && State.ws.readyState === WebSocket.OPEN) {
+        if (['approve','input_response','suggest_choice'].includes(data.type)) {
+            if (!State._pendingRequest || State._pendingRequest.conversation_id !== State.conversationId) return;
+            Object.assign(data,State._pendingRequest);
+            State._pendingRequest = null;
+        }
+        if (!Object.hasOwn(data, 'conversation_id')) data.conversation_id = State.conversationId;
+        State.ws.send(JSON.stringify(data));
+    }
 }
 
 
@@ -1957,13 +2075,13 @@ function fmtDate(iso) {
 
 // Bound DOM and hotkey event listeners
 function bindEvents() {
+    installQueueControls();
+    refreshActiveModels();
     DOM.sendBtn.addEventListener('click', sendUserMsg);
     DOM.chatInput.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendUserMsg(); } });
     DOM.chatInput.addEventListener('input', () => { DOM.chatInput.style.height = 'auto'; DOM.chatInput.style.height = Math.min(DOM.chatInput.scrollHeight, 200) + 'px'; });
     DOM.stopBtn.addEventListener('click', () => { wsSend({ type: 'stop' }); toast('Stopping...', 'info'); });
     DOM.newSessionBtn.addEventListener('click', () => {
-        if (State.agentRunning && !confirm('Agent running. New conversation?')) return;
-        if (State.agentRunning) wsSend({ type: 'stop' });
         wsSend({ type: 'new_session' });
     });
 
@@ -2338,6 +2456,7 @@ function showModelPage(pageId) {
 }
 
 function openModelPopup() {
+    refreshActiveModels();
     showModelPage('main');
     DOM.modelPopup.classList.add('open');
     DOM.modelTrigger.classList.add('open');
@@ -3233,3 +3352,220 @@ try {
         opt.classList.toggle('selected', opt.dataset.mode === 'full_auto');
     });
 } catch (_) { } // Non-fatal if elements are absent
+
+
+function preserveChatScroll(change) {
+    const chat = DOM.chatMessages;
+    const nearBottom = chat && chat.scrollHeight - chat.scrollTop - chat.clientHeight < 48;
+    change();
+    if (nearBottom) requestAnimationFrame(() => { chat.scrollTop = chat.scrollHeight; });
+}
+
+function onQueueUpdate(msg) {
+    if (msg.conversation_id !== State.conversationId) return;
+    // An active task has left the pending queue. Reconcile the visible chat
+    // even when the worker's user_message event was missed or unavailable.
+    if (msg.active && msg.active.task_id) {
+        onDispatchedUserMessage({conversation_id:msg.conversation_id,task_id:msg.active.task_id,content:msg.active.content,file_names:msg.active.file_names || []});
+    }
+    const panel = document.getElementById('session-queue-panel');
+    if (!panel) return;
+    preserveChatScroll(() => {
+        const list = panel.querySelector('.queue-items');
+        const pending = msg.pending || [];
+        const wasExpanded = panel.dataset.expanded === 'true' && panel.dataset.conversation === String(msg.conversation_id || '');
+        panel.dataset.conversation = String(msg.conversation_id || '');
+        panel.dataset.expanded = String(wasExpanded);
+        list.replaceChildren();
+        if (msg.active) {
+            const item = document.createElement('div');
+            const label = document.createElement('span');
+            label.textContent = 'Running: ' + msg.active.content;
+            label.title = msg.active.content;
+            item.classList.add('queue-active-task');
+            const stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'queue-stop';
+            stop.textContent = 'Interrupt';
+            stop.title = 'Interrupt the current task and pause the remaining queue';
+            stop.setAttribute('aria-label', 'Interrupt current task');
+            stop.onclick = () => {
+                if (State.conversationId !== msg.conversation_id) return;
+                wsSend({type:'stop',conversation_id:msg.conversation_id,task_id:msg.active.task_id});
+                stop.disabled = true;
+                stop.textContent = 'Interrupting…';
+            };
+            item.append(label,stop);
+            list.appendChild(item);
+        }
+        for (const task of pending) {
+            const item = document.createElement('div');
+            const label = document.createElement('span');
+            label.textContent = task.content;
+            label.title = task.content;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = 'Remove';
+            button.onclick = () => wsSend({type:'discard_task',task_id:task.task_id,conversation_id:msg.conversation_id});
+            item.append(label,button);
+            list.appendChild(item);
+        }
+        panel.querySelector('.queue-count').textContent = pending.length + ' queued' + (msg.paused ? ' · paused' : msg.active ? ' · working' : '');
+        const pause = panel.querySelector('.queue-pause');
+        pause.textContent = msg.paused ? 'Resume' : 'Pause';
+        pause.onclick = () => wsSend({type:msg.paused ? 'resume' : 'pause',conversation_id:msg.conversation_id});
+        const toggle = panel.querySelector('.queue-toggle');
+        list.hidden = !wasExpanded;
+        toggle.textContent = wasExpanded ? 'Hide list' : 'View list';
+        toggle.setAttribute('aria-expanded',String(wasExpanded));
+        panel.hidden = !msg.active && !pending.length && !msg.paused;
+    });
+}
+
+function installQueueControls() {
+    if (document.getElementById('session-queue-panel')) return;
+    const composer = DOM.chatInput.closest('.composer-card');
+    const toolbar = composer.querySelector('.composer-toolbar-left');
+    const panel = document.createElement('section');
+    panel.id = 'session-queue-panel';
+    panel.hidden = true;
+    panel.dataset.expanded = 'false';
+    panel.innerHTML = '<div class="queue-heading"><span class="queue-count">0 queued</span><div class="queue-actions"><button type="button" class="queue-pause">Pause</button><button type="button" class="queue-toggle" aria-expanded="false" aria-controls="session-queue-items">View list</button></div></div><div class="queue-items" id="session-queue-items" hidden></div>';
+    const toggle = panel.querySelector('.queue-toggle');
+    toggle.onclick = () => preserveChatScroll(() => {
+        const expanded = panel.dataset.expanded !== 'true';
+        panel.dataset.expanded = String(expanded);
+        panel.querySelector('.queue-items').hidden = !expanded;
+        toggle.textContent = expanded ? 'Hide list' : 'View list';
+        toggle.setAttribute('aria-expanded',String(expanded));
+    });
+    composer.prepend(panel);
+    const selector = document.createElement('input');
+    selector.type = 'hidden';
+    selector.id = 'delivery-mode';
+    selector.value = 'queue';
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'composer-dropdown-btn delivery-trigger';
+    trigger.setAttribute('aria-haspopup', 'menu');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.innerHTML = '<span class="delivery-label">Queue message</span><span aria-hidden="true">⌄</span>';
+    const menu = document.createElement('div');
+    menu.className = 'delivery-popup';
+    menu.setAttribute('role','menu');
+    menu.hidden = true;
+    const options = [['queue','Queue message','Wait until the current task finishes.'],['interrupt','Interrupt current task','Stop the current task and prioritize this message.']];
+    function closeDeliveryMenu() {
+        menu.hidden = true;
+        trigger.setAttribute('aria-expanded','false');
+    }
+    function positionDeliveryMenu() {
+        const rect = trigger.getBoundingClientRect();
+        menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+        menu.style.top = Math.max(8, rect.top - menu.offsetHeight - 8) + 'px';
+    }
+    for (const [value,label,description] of options) {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'delivery-option';
+        item.setAttribute('role','menuitemradio');
+        item.setAttribute('aria-checked',String(value === selector.value));
+        const text = document.createElement('span');
+        const title = document.createElement('strong');
+        title.textContent = label;
+        const desc = document.createElement('small');
+        desc.textContent = description;
+        text.append(title,desc);
+        const check = document.createElement('span');
+        check.className = 'delivery-check';
+        check.textContent = '✓';
+        item.append(text,check);
+        item.onclick = () => {
+            selector.value = value;
+            trigger.querySelector('.delivery-label').textContent = label;
+            for (const row of menu.children) row.setAttribute('aria-checked',String(row === item));
+            closeDeliveryMenu();
+            trigger.focus();
+        };
+        menu.appendChild(item);
+    }
+    trigger.onclick = () => {
+        if (!menu.hidden) { closeDeliveryMenu(); return; }
+        menu.hidden = false;
+        trigger.setAttribute('aria-expanded','true');
+        positionDeliveryMenu();
+        menu.querySelector('[aria-checked="true"]')?.focus();
+    };
+    document.addEventListener('pointerdown', e => { if (!menu.contains(e.target) && !trigger.contains(e.target)) closeDeliveryMenu(); });
+    document.addEventListener('keydown', e => { if (!menu.hidden && e.key === 'Escape') { closeDeliveryMenu(); trigger.focus(); } });
+    window.addEventListener('resize', () => { if (!menu.hidden) positionDeliveryMenu(); });
+    document.body.appendChild(menu);
+    (toolbar || composer).append(selector,trigger);
+    const temporary = document.createElement('button');
+    temporary.type = 'button';
+    temporary.id = 'temporary-chat-mode';
+    temporary.className = 'composer-dropdown-btn delivery-trigger';
+    temporary.title = 'Experimental ChatGPT temporary mode. Local history is retained; remote behavior is not yet verified.';
+    const updateTemporary = () => {
+        const enabled = sessionStorage.getItem('proxima-temporary:' + (State.conversationId || 'new')) === '1';
+        temporary.setAttribute('aria-pressed',String(enabled));
+        temporary.textContent = enabled ? 'Temporary Chat · ON' : 'Temporary Chat';
+    };
+    temporary.onclick = () => {
+        const key = 'proxima-temporary:' + (State.conversationId || 'new');
+        sessionStorage.setItem(key,temporary.getAttribute('aria-pressed') === 'true' ? '0' : '1');
+        updateTemporary();
+    };
+    updateTemporary();
+    (toolbar || composer).append(temporary);
+    window.setInterval(updateTemporary,500);
+}
+
+
+async function refreshActiveModels() {
+    const container = document.getElementById('model-options-container');
+    if (!container) return;
+    try {
+        const response = await fetch('/api/models', {cache:'no-store'});
+        if (!response.ok) throw new Error('Model catalogue unavailable');
+        const payload = await response.json();
+        const models = (payload.data || []).filter(m => m.id && m.status === 'enabled' && !['auto','all'].includes(m.id));
+        const unique = [...new Map(models.map(m => [m.id,m])).values()];
+        State._activeModels = new Set(unique.map(m => m.id));
+        if (unique.length) State._activeModels.add('auto');
+        container.replaceChildren();
+        if (!unique.length) {
+            container.textContent = 'No active models in Proxima';
+            return;
+        }
+        State._modelThinkingCapabilities = {};
+        for (const model of [{id:'auto',description:'Smart routing'},...unique]) {
+            if (model.thinking_levels) State._modelThinkingCapabilities[model.id] = model.thinking_levels;
+            const item = document.createElement('div');
+            item.className = 'model-option' + (State.selectedModel === model.id ? ' selected' : '');
+            item.dataset.value = model.id;
+            item.setAttribute('role','button');
+            item.tabIndex = 0;
+            const info = document.createElement('div');
+            info.className = 'model-option-info';
+            const name = document.createElement('div');
+            name.className = 'model-option-name';
+            name.textContent = model.description || model.id;
+            const desc = document.createElement('div');
+            desc.className = 'model-option-desc';
+            desc.textContent = model.id;
+            info.append(name,desc);
+            const check = document.createElement('div');
+            check.className = 'model-option-check';
+            item.append(info,check);
+            const choose = () => {setModel(model.id,true);closeModelPopup();};
+            item.onclick = choose;
+            item.onkeydown = e => {if(e.key === 'Enter' || e.key === ' ') {e.preventDefault();choose();}};
+            container.appendChild(item);
+        }
+        if (!State._activeModels.has(State.selectedModel)) setModel('auto',false);
+    } catch (err) {
+        State._activeModels = new Set();
+        container.textContent = 'Unable to load active models';
+    }
+}

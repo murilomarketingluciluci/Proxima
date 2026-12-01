@@ -264,6 +264,13 @@ class _PersistentWorker:
     def is_alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
+    @staticmethod
+    def _worker_environment():
+        from pathlib import Path
+        package_root = str(Path(__file__).resolve().parents[2])
+        existing = os.environ.get("PYTHONPATH", "")
+        return {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in (package_root, existing) if p), "PYTHONIOENCODING": "utf-8"}
+
     def _start(self):
         """Starts worker process."""
         self._cleanup()
@@ -280,8 +287,7 @@ class _PersistentWorker:
             encoding="utf-8",
             errors="replace",
             env={
-                **os.environ,
-                "PYTHONIOENCODING": "utf-8",
+                **self._worker_environment(),
                 "PROXIMA_EXEC_CWD": _safe_cwd(),
             },
         )
@@ -443,7 +449,7 @@ class _PersistentWorker:
                 encoding="utf-8",
                 errors="replace",
                 cwd=run_cwd,
-                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                env=self._worker_environment(),
                 timeout=float(os.environ.get("PROXIMA_FALLBACK_EXEC_TIMEOUT", "300")),
             )
             if result.returncode != 0:

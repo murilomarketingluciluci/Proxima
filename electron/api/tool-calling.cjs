@@ -26,6 +26,16 @@ function buildToolCallingPrompt(body) {
 
     parts.push(TOOL_SYSTEM);
     parts.push('');
+    if (body._proximaTemporaryBridge === true) {
+        parts.push(`TEMPORARY CHAT — PROXIMA LOCAL EXECUTION BRIDGE:
+You are generating a response for Proxima Agent, which runs on the user's Windows PC. The ChatGPT website itself does not have the execute tool. That is expected. The Proxima application interprets your response and executes properly formatted tool calls on the user's local computer.
+When the user requests reading a Windows file, running Python, inspecting a repository or any other local operation, do NOT claim the task is impossible merely because the ChatGPT website has no direct access to local files or no native execute tool. Instead, output the exact JSON envelope specified above. Proxima will perform the execution and return an actual result in the next turn.
+Use ONLY the tool name execute, with a Python code string in arguments.code and a short description in arguments.description. Example:
+{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"execute","arguments":{"code":"print('PROXIMA_EXECUTE_TEST')","description":"Testar o executor local"}}}]}
+Never assert the code has executed before receiving [TOOL RESULT call_1]. Never fabricate file content, verification results, or execution success. If a tool result is returned, analyze the real output and continue the task. For requests that do not need local execution, answer normally in plain text.
+The above describes a RESPONSE PROTOCOL handled by Proxima, not a claim that a native ChatGPT tool is installed.`);
+        parts.push('');
+    }
 
     parts.push('=== AVAILABLE TOOLS ===');
     tools.forEach(t => {

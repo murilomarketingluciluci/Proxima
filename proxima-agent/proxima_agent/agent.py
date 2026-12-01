@@ -600,109 +600,14 @@ def _execute_full_pipeline(
 
 
 def _extract_code(text: str) -> tuple | None:
-    """Extracts executable Python code from text response."""
-    if not text or len(text) < 10:
+    """Accept explicit execution requests, never explanatory code blocks."""
+    if not isinstance(text, str):
         return None
-    
-    for pattern in [
-        r'```python\s*\n([\s\S]*?)\n\s*```',
-        r'```py\s*\n([\s\S]*?)\n\s*```',
-    ]:
-        m = re.search(pattern, text, re.IGNORECASE)
-        if m and len(m.group(1).strip()) > 5:
-            return (m.group(1).strip(), "Code block", "code_block")
-    
-    if '"tool_calls"' in text or ('"name"' in text and '"code"' in text):
-        result = _parse_tool_call_json(text)
-        if result:
-            return result
-    
-    m = re.search(r'```\w*\s*\n([\s\S]*?)\n\s*```', text)
-    if m:
-        code = m.group(1).strip()
-        python_signals = ['import ', 'print(', 'def ', 'from ', 'os.', 'Path(', 'subprocess', 'open(', 'Browser(']
-        if any(sig in code for sig in python_signals) and len(code) > 10:
-            return (code, "Code block", "code_block")
-    
-    m = re.search(r'```(?:python|py)\s*\n([\s\S]+)', text, re.IGNORECASE)
-    if not m:
-        m = re.search(r'```\w+\s*\n([\s\S]+)', text)
-    if m:
-        code = m.group(1).strip()
-        if code.endswith('```'):
-            code = code[:-3].strip()
-        python_signals = ['import ', 'print(', 'def ', 'from ', 'os.', 'Path(', 'subprocess', 'open(', 'Browser(']
-        if any(sig in code for sig in python_signals) and len(code) > 10:
-            return (code, "Code block", "code_block")
-    
-    return None
+    return _parse_tool_call_json(text)
 
 
-def _parse_tool_call_json(text: str) -> tuple | None:
-    """Extracts code from JSON tool_calls format."""
-    
-    def _extract_from_data(data):
-        if "tool_calls" in data and data["tool_calls"]:
-            tc = data["tool_calls"][0]
-            fn = tc.get("function", tc)
-            args = fn.get("arguments", {})
-            if isinstance(args, str):
-                try: args = json.loads(args)
-                except Exception: pass
-            if isinstance(args, dict):
-                code = args.get("code", "")
-                desc = args.get("description", "Executing...")
-                if code and len(code) > 5:
-                    return (code, desc, "tool_call_json")
-        return None
-    
-    try:
-        result = _extract_from_data(json.loads(text.strip()))
-        if result: return result
-    except Exception:
-        pass
-    
-    m = re.search(r'```(?:json)?\s*\n?([\s\S]*?)\n?\s*```', text)
-    if m:
-        try:
-            result = _extract_from_data(json.loads(m.group(1).strip()))
-            if result: return result
-        except Exception:
-            pass
-    
-    for marker in ['{"tool_calls"', '"tool_calls"']:
-        idx = text.find(marker)
-        if idx < 0:
-            continue
-        brace = text.rfind('{', 0, idx + 1) if marker[0] != '{' else idx
-        if brace < 0:
-            continue
-        depth = 0
-        for i in range(brace, len(text)):
-            if text[i] == '{': depth += 1
-            elif text[i] == '}':
-                depth -= 1
-                if depth == 0:
-                    try:
-                        result = _extract_from_data(json.loads(text[brace:i+1]))
-                        if result: return result
-                    except Exception:
-                        pass
-                    break
-    
-    m = re.search(r'"code"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
-    if m:
-        try:
-            code = m.group(1)
-            code = code.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"').replace('\\\\', '\\')
-            if len(code) > 10 and any(s in code for s in ['import ', 'print(', 'def ', 'from ', 'Browser(']):
-                dm = re.search(r'"description"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
-                desc = dm.group(1) if dm else "Executing..."
-                return (code, desc, "code_field_extract")
-        except Exception:
-            pass
-    
-    return None
+from .execution_parser import _parse_tool_call_json
+
 
 _session_brain: Brain | None = None
 _session_prompt_mgr: PromptManager | None = None
@@ -1318,7 +1223,7 @@ def run_agent_loop(client: OpenAI, config: dict, user_message: str, messages: li
                 if effective_file:
                     extra_body["filePath"] = effective_file
                 if conversation_id:
-                    extra_body["conversationId"] = conversation_id
+                    extra_body["conversationId"] = ("temporary:" if config.get("temporary_chat") else "") + conversation_id
                 if config.get("thinking_level"):
                     extra_body["thinking_level"] = config["thinking_level"]
 

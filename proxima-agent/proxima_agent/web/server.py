@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import db
 from .agent_bridge import WebConsole, AgentRunner
+from .session_runtime import SessionRuntime
 
 
 _STATIC_DIR = Path(__file__).parent / "static"
@@ -141,9 +142,12 @@ async def serve_chat(conv_id: str):
 
 @app.get("/api/status")
 async def get_status():
+    active = sum(1 for runtime in _runtimes.values() if runtime.running)
     return {
-        "connected": _active_ws is not None,
-        "agent_running": _agent_runner.is_running,
+        "connected": any(bool(sockets) for sockets in _subscribers.values()),
+        "agent_running": active > 0,
+        "active_sessions": active,
+        "session_count": len(_runtimes),
     }
 
 
@@ -340,7 +344,10 @@ async def get_gateway_models():
         async with httpx.AsyncClient(timeout=5.0) as client:
             r = await client.get(f"{gateway_url}/models")
             if r.status_code == 200:
-                return r.json()
+                payload = r.json()
+                rows = payload.get("data", [])
+                payload["data"] = [m for m in rows if isinstance(m, dict) and m.get("status") == "enabled"]
+                return payload
     except Exception as e:
         return {"data": [], "error": str(e)}
     return {"data": []}
@@ -416,181 +423,139 @@ async def byok_save_model(data: dict):
 
 
 
+_runtimes = {}
+_subscribers = {}
+
+
+async def _publish_conversation(event):
+    conversation_id = event.get("conversation_id")
+    for socket in tuple(_subscribers.get(conversation_id, ())):
+        try:
+            await socket.send_json(event)
+        except Exception:
+            _subscribers.get(conversation_id, set()).discard(socket)
+
+
+def _runtime(conversation_id):
+    if conversation_id not in _runtimes:
+        _runtimes[conversation_id] = SessionRuntime(conversation_id, _publish_conversation)
+    return _runtimes[conversation_id]
+
+
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
-    global _active_ws, _active_console
-
     if not _origin_allowed(ws.headers.get("origin"), ws.url.port):
-        await ws.close(code=1008)  # policy violation
+        await ws.close(code=1008)
         return
-
-    async with _ws_lock:
-        if _active_ws is not None:
-            old_ws = _active_ws
-            _active_ws = None
-            _active_console = None
-            try:
-                await old_ws.close()
-            except Exception:
-                pass
-            await asyncio.sleep(0.1)
-
-        await ws.accept()
-        _active_ws = ws
-
-    loop = asyncio.get_event_loop()
-    console = WebConsole(loop, ws)
-    _active_console = console
-
+    await ws.accept()
     from ..config import load_config
     config = load_config()
-    gateway_ok = await check_gateway_health(
-        config.get("api_url") or _gateway_url(),
-        config.get("api_key")
-    )
+    selected = None
+    gateway_ok = await check_gateway_health(config.get("api_url") or _gateway_url(), config.get("api_key"))
+    await ws.send_json({"type": "status", "connected": gateway_ok, "running": False,
+                        "model": config.get("model", "auto"), "mode": config.get("permission_mode", "smart")})
 
-    if _active_ws is not ws:
-        console.disconnect()
-        return
-
-    try:
-        await ws.send_json({
-            "type": "status",
-            "connected": gateway_ok,
-            "model": config.get("model", "auto"),
-            "mode": config.get("permission_mode", "smart"),
-            "running": False,
-        })
-    except (RuntimeError, WebSocketDisconnect):
-        console.disconnect()
-        return
-
-    conv_id = None
+    async def subscribe(cid):
+        nonlocal selected
+        if not cid or not isinstance(cid, str):
+            return None
+        if selected and selected != cid:
+            _subscribers.get(selected, set()).discard(ws)
+        selected = cid
+        _subscribers.setdefault(cid, set()).add(ws)
+        runtime = _runtime(cid)
+        await runtime.publish_queue()
+        await ws.send_json({"type": "status", "running": runtime.running, "conversation_id": cid})
+        await runtime.replay_request(ws)
+        return runtime
 
     try:
         while True:
-            raw = await ws.receive_text()
             try:
-                msg = json.loads(raw)
-            except Exception:
+                msg = json.loads(await ws.receive_text())
+            except (ValueError, TypeError):
                 continue
-
-            msg_type = msg.get("type", "")
-
-            if msg_type == "message":
-                content = msg.get("content", "").strip()
-                if not content:
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("type")
+            try:
+                if kind == "subscribe":
+                    await subscribe(msg.get("conversation_id"))
                     continue
-
-                client_conv_id = msg.get("conversation_id")
-                if client_conv_id:
-                    conv_id = client_conv_id
-
-                if conv_id is None:
-                    conv_id = db.create_conversation(
-                        model=msg.get("model", config.get("model", "auto")),
-                        mode=msg.get("mode", config.get("permission_mode", "smart")),
-                    )
-                    await ws.send_json({
-                        "type": "session_init",
-                        "conversation_id": conv_id,
-                    })
-
-                db.save_message(conv_id, "user", content)
-
-                if db.count_messages(conv_id) <= 1:
-                    title = content[:80].replace("\n", " ")
-                    db.update_conversation_title(conv_id, title)
-
-                await ws.send_json({
-                    "type": "user_message",
-                    "content": content,
-                })
-
-                model = msg.get("model", config.get("model", "auto"))
-                mode = msg.get("mode", config.get("permission_mode", "smart"))
-                file_path = msg.get("file_path")
-                thinking_level = msg.get("thinking_level")
-                _agent_runner.start(
-                    console=console,
-                    user_message=content,
-                    model=model,
-                    mode=mode,
-                    conversation_id=conv_id,
-                    file_path=file_path,
-                    thinking_level=thinking_level,
-                )
-
-            elif msg_type == "approve":
-                approved = msg.get("approved", False)
-                console.receive_input("y" if approved else "n")
-
-            elif msg_type == "suggest_choice":
-                value = msg.get("value")
-                if value is None:
-                    value = str(msg.get("choice", ""))
-                console.receive_input(value)
-
-            elif msg_type == "input_response":
-                value = msg.get("value", "")
-                console.receive_input(value)
-
-            elif msg_type == "stop":
-                _agent_runner.stop()
-
-            elif msg_type == "new_session":
-                _agent_runner.reset()
-                conv_id = None
-                await ws.send_json({
-                    "type": "session_reset",
-                })
-
-            elif msg_type == "set_model":
-                model = msg.get("model", "auto")
-                config["model"] = model
-                from ..config import load_config as _reload_cfg, save_config
-                _fresh = _reload_cfg()
-                _fresh["model"] = model
-                save_config(_fresh)
-                await ws.send_json({
-                    "type": "status",
-                    "model": model,
-                })
-
-            elif msg_type == "set_mode":
-                mode = msg.get("mode", config.get("permission_mode", "smart"))
-                config["permission_mode"] = mode
-                from ..config import load_config as _reload_cfg, save_config
-                _fresh = _reload_cfg()
-                _fresh["permission_mode"] = mode
-                save_config(_fresh)
-                await ws.send_json({
-                    "type": "status",
-                    "mode": mode,
-                })
-
-            elif msg_type == "set_multi_agent":
-                enabled = msg.get("enabled", False)
-                config["multi_agent"] = bool(enabled)
-                from ..config import load_config as _reload_cfg, save_config
-                _fresh = _reload_cfg()
-                _fresh["multi_agent"] = bool(enabled)
-                save_config(_fresh)
-                await ws.send_json({
-                    "type": "status",
-                    "multi_agent": bool(enabled),
-                })
-
+                if kind == "new_session":
+                    if selected:
+                        _subscribers.get(selected, set()).discard(ws)
+                    selected = None
+                    await ws.send_json({"type": "session_reset", "conversation_id": None})
+                    continue
+                if kind in ("set_model", "set_mode", "set_multi_agent"):
+                    key = {"set_model": "model", "set_mode": "permission_mode", "set_multi_agent": "multi_agent"}[kind]
+                    field = {"set_model": "model", "set_mode": "mode", "set_multi_agent": "enabled"}[kind]
+                    value = msg.get(field)
+                    config[key] = value
+                    await ws.send_json({"type": "status", "mode" if key == "permission_mode" else key: value})
+                    continue
+                if kind == "message":
+                    content = str(msg.get("content") or "").strip()
+                    if not content:
+                        continue
+                    model = msg.get("model") or config.get("model", "auto")
+                    mode = msg.get("mode") or config.get("permission_mode", "smart")
+                    if mode not in ("smart", "suggest", "full_auto"):
+                        raise ValueError("Invalid permission mode")
+                    catalogue = await get_gateway_models()
+                    allowed = {m.get("id") for m in catalogue.get("data", []) if m.get("status") == "enabled"}
+                    allowed.discard("auto")
+                    allowed.discard("all")
+                    allowed.discard(None)
+                    if not allowed or (model != "auto" and model not in allowed):
+                        raise ValueError("Model unavailable or disabled in Proxima")
+                    cid = msg.get("conversation_id") or selected
+                    if not cid:
+                        cid = db.create_conversation(model=model, mode=mode)
+                        db.update_conversation_title(cid, content[:80].replace("\n", " "))
+                        await ws.send_json({"type": "session_init", "conversation_id": cid})
+                    runtime = await subscribe(cid)
+                    if runtime is None:
+                        raise ValueError("Invalid conversation")
+                    temporary_chat = msg.get("temporary_chat") is True
+                    if temporary_chat and model.split(":", 1)[0] != "chatgpt":
+                        raise ValueError("Temporary Chat requires an explicit ChatGPT model")
+                    task_config = dict(config, model=model, temporary_chat=temporary_chat)
+                    if msg.get("thinking_level"):
+                        task_config["thinking_level"] = msg["thinking_level"]
+                    await runtime.submit({"content": content, "config": task_config,
+                                          "mode": mode, "file_path": msg.get("file_path"),
+                                          "file_names": [name for name in msg.get("file_names", []) if isinstance(name, str)][:1]},
+                                         interrupt=msg.get("delivery") == "interrupt")
+                    continue
+                cid = msg.get("conversation_id") or selected
+                runtime = _runtimes.get(cid)
+                if runtime is None or cid != selected:
+                    continue
+                if kind == "stop":
+                    active = runtime.queue.snapshot()["active"]
+                    requested_task = msg.get("task_id")
+                    if requested_task and (not active or active["task_id"] != requested_task):
+                        continue
+                    await runtime.cancel()
+                elif kind == "pause":
+                    await runtime.pause()
+                elif kind == "resume":
+                    await runtime.resume()
+                elif kind == "discard_task":
+                    await runtime.discard(msg.get("task_id"))
+                elif kind == "approve":
+                    await runtime.input("y" if msg.get("approved") else "n", msg.get("task_id"), msg.get("request_id"))
+                elif kind in ("input_response", "suggest_choice"):
+                    await runtime.input(msg.get("value", msg.get("choice", "")), msg.get("task_id"), msg.get("request_id"))
+            except Exception as exc:
+                await ws.send_json({"type": "error", "message": str(exc), "conversation_id": selected})
     except WebSocketDisconnect:
         pass
-    except Exception:
-        pass
     finally:
-        console.disconnect()
-        async with _ws_lock:
-            if _active_ws is ws:
-                _active_ws = None
-                _active_console = None
+        if selected:
+            _subscribers.get(selected, set()).discard(ws)
 
 
 def run_server(host: str = None, port: int = None):

@@ -1173,6 +1173,7 @@
     }
 
     async function send(message, engine, attachments, sessionId, _isRecovery) {
+        var temporaryChat = typeof sessionId === 'string' && sessionId.startsWith('temporary:');
         activateSession(sessionId);
 
         var token = await _getToken();
@@ -1311,7 +1312,7 @@
         try {
             var cPrepBody = {
                 action: 'next',
-                is_do_not_remember: false,
+                is_do_not_remember: temporaryChat,
                 model: chosenModel,
                 parent_message_id: _parentMessageId || 'client-created-root',
                 timezone: tz,
@@ -1353,7 +1354,7 @@
             turn_attribution: { turn_trigger: 'composer' },
             action: 'next',
             is_do_not_remember: false,
-            history_and_training_disabled: false,
+            history_and_training_disabled: temporaryChat,
             model: chosenModel,
             parent_message_id: _parentMessageId || 'client-created-root',
             timezone: tz,
@@ -1400,7 +1401,7 @@
             model: chosenModel,
             parent_message_id: _parentMessageId || 'client-created-root',
             timezone_offset_min: tzOffset,
-            history_and_training_disabled: false,
+            history_and_training_disabled: temporaryChat,
             conversation_mode: { kind: 'primary_assistant' },
             force_paragen: false,
             force_nulligen: false,

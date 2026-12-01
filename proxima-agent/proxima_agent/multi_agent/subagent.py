@@ -87,31 +87,10 @@ _TOOL_SCHEMA = {
 
 
 def _extract_code_simple(text: str) -> tuple | None:
-    """Extracts code from model response."""
-    import re
-
-    try:
-        parsed = json.loads(text.strip())
-        if isinstance(parsed, dict) and "tool_calls" in parsed:
-            tc = parsed["tool_calls"][0]
-            args = tc.get("function", {}).get("arguments", {})
-            if isinstance(args, str):
-                args = json.loads(args)
-            code = args.get("code", "")
-            desc = args.get("description", "Executing...")
-            if code:
-                return code, desc
-    except (json.JSONDecodeError, KeyError, IndexError, TypeError):
-        pass
-
-    pattern = r'```(?:python)?\s*\n(.*?)```'
-    matches = re.findall(pattern, text, re.DOTALL)
-    if matches:
-        code = matches[0].strip()
-        if code:
-            return code, "Executing code block"
-
-    return None
+    """Accept only explicit, validated execution requests."""
+    from ..execution_parser import _parse_tool_call_json
+    result = _parse_tool_call_json(text)
+    return result[:2] if result is not None else None
 
 
 def _trim_subagent_messages(messages: list) -> list:
@@ -139,6 +118,8 @@ def run_subagent(
 
     config = load_config()
     context = context or {}
+    from uuid import uuid4
+    subagent_conversation_id = "subagent-" + uuid4().hex
 
     from openai import OpenAI
     api_url = config.get("api_url", "http://127.0.0.1:3210/v1")
@@ -170,6 +151,7 @@ def run_subagent(
                 messages=messages,
                 tools=[_TOOL_SCHEMA],
                 temperature=0.7,
+                extra_body={"conversationId": subagent_conversation_id},
             )
         except Exception as e:
             from ..error_classifier import classify_api_error, ErrorKind
